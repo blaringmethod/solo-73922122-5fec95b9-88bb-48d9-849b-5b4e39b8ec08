@@ -17,6 +17,8 @@ SQLite 保存每批转运记录，并对「可能装法」做最坏情况分析�
 - 每套候选标签按「所有可行装法中错送最多」的那种装法计分（最坏情况）。
 - 选最坏错送件数最少的方案；平手时选换签数最少的；再平手按标签字典序取最小，
   保证可重复。
+- 拖车临发前故障时可以把整车行李转到备用车（见「换车」）。备用车承接故障车的
+  实装件数与线路标签，故障车号在本批退役，不得再用于发车或充当备用车。
 
 ## 接口
 
@@ -24,10 +26,35 @@ SQLite 保存每批转运记录，并对「可能装法」做最坏情况分析�
 | --- | --- | --- |
 | POST | `/batches` | 录入一批转运记录 |
 | GET | `/batches` | 列出最近批次 |
-| GET | `/batches/{id}` | 查看批次当前状态、可行装法数、当前标签的最坏错送数 |
+| GET | `/batches/{id}` | 查看批次当前状态、可行装法数、当前标签的最坏错送数、已退役的车 |
+| POST | `/batches/{id}/swaps` | 换车：`from_cart_id`（故障车）+ `to_cart_id`（备用车） |
 | POST | `/batches/{id}/departures` | 登记发车：`cart_id` + 现场所见 `observed_label` |
 | POST | `/batches/{id}/plan` | 算单：返回换签清单、最坏件数、一种对应装法，及 `plan_digest` |
 | POST | `/batches/{id}/confirm` | 确认：带回 `plan_digest` 或换签清单，整单换签 |
+
+### 换车
+
+`POST /batches/{id}/swaps`，请求体：
+
+```json
+{"from_cart_id": "B", "to_cart_id": "N1"}
+```
+
+- 备用车必须在本批**从未用过**：不能是现车、不能是已退役的车、也不能是已经被
+  另一次换车用掉的备用车，否则 `409 spare_already_used`。故障车与备用车相同返回
+  `422`。
+- 备用车原地接替故障车：沿用其批次内位置、`loaded_count` 与当前 `label`；所有
+  行李的 `possible_cart_ids` 中原故障车号一并换成备用车号。返回 `carts`（现车）
+  和 `retired_carts`（退役车及承接车）。
+- 故障车已登记发车时退回 `409 cart_departed`，不修改任何数据。
+- 换车与发车都走同一个串行化写事务，按成功入账的先后办理：
+  - 先发车、后换车：换车被拒（`cart_departed`）。
+  - 先换车、后对原车号报发车：退回 `409 cart_replaced`；对备用车号发车正常办理。
+- 换车成功会改变批次状态摘要，旧 `plan_digest` 仍可凭原摘要确认：确认时按**现车
+  状态**重新核算原算单的目标标签，只要仍可行且最优就入账。回执、批次详情、新算
+  单都只列现车号。
+- 换车记录落在 SQLite 的 `cart_swaps` 表里，重启后仍能区分现车与退役车；旧库
+  （没有该表）启动时会自动补建，已有批次可直接换车。
 
 ### 发车
 
@@ -50,6 +77,9 @@ SQLite 保存每批转运记录，并对「可能装法」做最坏情况分析�
   `409 plan_infeasible` / `409 plan_stale`，且**不修改任何标签**。
 - 校验通过才在同一事务内整单换签，并记录 `relabel_count` / `relabeled_at`。
 - 同一份方案重复确认是幂等的：标签已在位且重新校验仍成立时返回成功，不重复计数。
+- 换车后确认旧单：目标标签按**车在批次内的位置**保存，换车只换号不换位，因此旧
+  `plan_digest` 按现车状态复核后仍可入账，回执中的换签清单、标签、装法都列现车号。
+  若用 `changes` 直接提交，车号必须写现车号，写退役车号返回 `409 cart_replaced`。
 
 所有失败都发生在写标签之前，退回时各车标签照旧。
 
@@ -70,7 +100,7 @@ docker compose --profile test run --rm tests
 ### 本地（无 Docker）
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m pip install -r requirements.txt -r requirements-test.txt
 DATABASE_PATH=data/yard.db uvicorn app.main:app --host 0.0.0.0 --port 8000
 python3 -m pytest
 ```
@@ -96,15 +126,20 @@ curl -s -X POST $BASE/batches -H 'content-type: application/json' -d '{
 }'
 # 记下返回的 batch_id
 
-# 2) 可选：登记发车（标签不符会被退回）
+# 2) 可选：换车（故障车 B 换成备用车 N1，B 从此退役）
+curl -s -X POST $BASE/batches/<batch_id>/swaps \
+  -H 'content-type: application/json' \
+  -d '{"from_cart_id": "B", "to_cart_id": "N1"}'
+
+# 3) 可选：登记发车（标签不符会被退回；换车后要用现车号）
 curl -s -X POST $BASE/batches/<batch_id>/departures \
   -H 'content-type: application/json' \
   -d '{"cart_id": "B", "observed_label": "L1"}'
 
-# 3) 算单
+# 4) 算单
 curl -s -X POST $BASE/batches/<batch_id>/plan
 
-# 4) 确认（把算单的 plan_digest 带回）
+# 5) 确认（把算单的 plan_digest 带回）
 curl -s -X POST $BASE/batches/<batch_id>/confirm \
   -H 'content-type: application/json' \
   -d '{"plan_digest": "<plan_digest>"}'
@@ -113,7 +148,7 @@ curl -s -X POST $BASE/batches/<batch_id>/confirm \
 ## 代码结构
 
 - `app/planner.py` —— 纯逻辑：枚举装法、按最坏情况计分、枚举合法标签、选最优方案。
-- `app/db.py` —— SQLite 存储与「录入 / 发车 / 算单 / 确认」事务。
+- `app/db.py` —— SQLite 存储与「录入 / 发车 / 算单 / 确认 / 换车」事务。
 - `app/schemas.py` —— Pydantic 入参出参。
 - `app/main.py` —— FastAPI 应用与路由。
-- `tests/` —— 规划器单测（含独立暴力对照）、接口流程测试。
+- `tests/` —— 规划器单测（含独立暴力对照）、接口流程测试、换车与并发争用测试。

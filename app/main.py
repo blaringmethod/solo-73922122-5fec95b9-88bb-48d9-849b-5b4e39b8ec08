@@ -19,6 +19,8 @@ from .schemas import (
     DomainError,
     HealthOut,
     PlanOut,
+    SwapIn,
+    SwapOut,
 )
 
 DB_PATH = os.environ.get("DATABASE_PATH", db.DEFAULT_DB_PATH)
@@ -37,12 +39,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
         version="1.0.0",
         description=(
             "转运区漏扫行李的整车换签接口。\n\n"
-            "录入 → 登记发车 → 算单 → 确认 四步。\n\n"
+            "录入 → 换车（可选）→ 登记发车 → 算单 → 确认 五步。\n\n"
+            "**换车**把故障拖车整体换成备用车：备用车承接实装件数和线路标签，故障车号"
+            "本批退役。换车与发车按成功入账的先后办理，退役车号不能发车。"
             "**算单**会对每一种可能的实际装车方式穷举，按每种标签方案下错送最多的装法计分，"
             "选出最坏错送件数最少、平手时换签最少且字典序最小的方案。"
             "算单后仍可登记发车；发车使用现场所见标签核对，对不上退回。"
             "**确认**时以入账前的标签和发车记录重新核对：方案仍可行且最优才整单换签，"
-            "否则整单退回且所有标签保持原样。"
+            "否则整单退回且所有标签保持原样。换车前算出的单仍可凭原 plan_digest 按现车"
+            "状态复核后确认。"
         ),
         lifespan=lifespan,
     )
@@ -86,6 +91,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
     )
     def get_batch(batch_id: str) -> dict:
         return db.get_batch(app.state.db_path, batch_id)
+
+    @app.post(
+        "/batches/{batch_id}/swaps",
+        response_model=SwapOut,
+        tags=["换车"],
+        summary="把故障拖车换成备用拖车",
+    )
+    def swap_cart(batch_id: str, payload: SwapIn) -> dict:
+        return db.swap_cart(
+            app.state.db_path, batch_id, payload.from_cart_id, payload.to_cart_id
+        )
 
     @app.post(
         "/batches/{batch_id}/departures",

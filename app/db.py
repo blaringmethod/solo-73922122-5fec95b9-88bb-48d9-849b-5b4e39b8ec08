@@ -76,8 +76,24 @@ CREATE TABLE IF NOT EXISTS plans (
     applied_at    TEXT
 );
 
+-- Every successful cart replacement.  ``from_cart_id`` is retired for the rest
+-- of the batch's life and may never be used again, either as a current cart or
+-- as a spare.  Keeping this table on disk is what lets a restarted process tell
+-- a current cart from a cart that has already been swapped out.
+CREATE TABLE IF NOT EXISTS cart_swaps (
+    batch_id     TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+    cart_ordinal INTEGER NOT NULL,
+    from_cart_id TEXT NOT NULL,
+    to_cart_id   TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    loaded_count INTEGER NOT NULL,
+    swapped_at   TEXT NOT NULL,
+    PRIMARY KEY (batch_id, from_cart_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_batches_created ON batches(created_at);
 CREATE INDEX IF NOT EXISTS idx_plans_batch ON plans(batch_id);
+CREATE INDEX IF NOT EXISTS idx_cart_swaps_batch ON cart_swaps(batch_id);
 """
 
 _WRITE_LOCK = threading.RLock()
@@ -140,6 +156,22 @@ def _fetch_batch(conn: sqlite3.Connection, batch_id: str) -> sqlite3.Row:
     if row is None:
         raise DomainError(404, "batch_not_found", f"batch {batch_id!r} does not exist")
     return row
+
+
+def _retired_cart_rows(conn: sqlite3.Connection, batch_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "cart_id": row["from_cart_id"],
+            "replaced_by": row["to_cart_id"],
+            "loaded_count": row["loaded_count"],
+            "label": row["label"],
+            "swapped_at": row["swapped_at"],
+        }
+        for row in conn.execute(
+            "SELECT * FROM cart_swaps WHERE batch_id = ? ORDER BY rowid", (batch_id,)
+        )
+    ]
+
 
 
 def _fetch_carts(conn: sqlite3.Connection, batch_id: str) -> list[CartState]:
@@ -278,6 +310,7 @@ def _batch_payload(conn: sqlite3.Connection, batch_id: str) -> dict[str, Any]:
         "relabel_count": row["relabel_count"],
         "relabeled_at": row["relabeled_at"],
         "carts": _cart_rows(conn, batch_id),
+        "retired_carts": _retired_cart_rows(conn, batch_id),
         "bags": _bag_rows(conn, batch_id),
         "feasible_loading_count": len(model.loadings),
         "current_worst_case_misdelivered": current_worst,
@@ -422,6 +455,16 @@ def list_batches(path: str, limit: int = 50) -> list[dict[str, Any]]:
         return [_batch_payload(conn, row["batch_id"]) for row in rows]
 
 
+def _is_retired_cart(conn: sqlite3.Connection, batch_id: str, cart_id: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM cart_swaps WHERE batch_id = ? AND from_cart_id = ?",
+            (batch_id, cart_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def record_departure(
     path: str, batch_id: str, cart_id: str, observed_label: str
 ) -> dict[str, Any]:
@@ -432,6 +475,16 @@ def record_departure(
             (batch_id, cart_id),
         ).fetchone()
         if row is None:
+            # A cart that has been swapped out is no longer part of this batch,
+            # even if the caller still knows its old cart id and label.
+            if _is_retired_cart(conn, batch_id, cart_id):
+                raise DomainError(
+                    409,
+                    "cart_replaced",
+                    f"cart {cart_id!r} has been replaced by a spare cart and "
+                    "cannot depart for this batch",
+                    {"cart_id": cart_id},
+                )
             raise DomainError(
                 404,
                 "cart_not_found",
@@ -467,6 +520,121 @@ def record_departure(
             "label": updated["label"],
             "departed": bool(updated["departed"]),
             "departed_at": updated["departed_at"],
+        }
+
+
+def swap_cart(
+    path: str, batch_id: str, from_cart_id: str, to_cart_id: str
+) -> dict[str, Any]:
+    """Replace a broken cart with a spare, continuing the same batch.
+
+    The spare inherits the broken cart's position in the batch, its loaded
+    count and its current line label.  Every bag record that listed the broken
+    cart now lists the spare, and the broken cart id is retired for the rest of
+    the batch.  A cart that has already been recorded as departed cannot be
+    swapped.  All of this happens in one serialized transaction, so a concurrent
+    departure either commits first (and blocks the swap) or sees the swap's
+    result.
+    """
+
+    with _transaction(path) as conn:
+        _fetch_batch(conn, batch_id)
+        if from_cart_id == to_cart_id:
+            raise DomainError(
+                422,
+                "same_cart",
+                "the spare cart must differ from the broken cart",
+                {"cart_id": from_cart_id},
+            )
+        row = conn.execute(
+            "SELECT * FROM carts WHERE batch_id = ? AND cart_id = ?",
+            (batch_id, from_cart_id),
+        ).fetchone()
+        if row is None:
+            if _is_retired_cart(conn, batch_id, from_cart_id):
+                raise DomainError(
+                    409,
+                    "cart_replaced",
+                    f"cart {from_cart_id!r} has already been replaced",
+                    {"cart_id": from_cart_id},
+                )
+            raise DomainError(
+                404,
+                "cart_not_found",
+                f"cart {from_cart_id!r} is not part of batch {batch_id!r}",
+            )
+        if row["departed"]:
+            raise DomainError(
+                409,
+                "cart_departed",
+                f"cart {from_cart_id!r} has already been recorded as departed "
+                "and cannot be swapped",
+                {"cart_id": from_cart_id, "departed_at": row["departed_at"]},
+            )
+
+        # The spare must never have been used in this batch: not as a current
+        # cart, not as a retired cart, and not as a spare for another cart.
+        if (
+            conn.execute(
+                "SELECT 1 FROM carts WHERE batch_id = ? AND cart_id = ?",
+                (batch_id, to_cart_id),
+            ).fetchone()
+            is not None
+        ):
+            raise DomainError(
+                409,
+                "spare_already_used",
+                f"cart {to_cart_id!r} is already a cart in this batch",
+                {"cart_id": to_cart_id},
+            )
+        if _is_retired_cart(conn, batch_id, to_cart_id) or conn.execute(
+            "SELECT 1 FROM cart_swaps WHERE batch_id = ? AND to_cart_id = ?",
+            (batch_id, to_cart_id),
+        ).fetchone() is not None:
+            raise DomainError(
+                409,
+                "spare_already_used",
+                f"cart {to_cart_id!r} has already been used in this batch",
+                {"cart_id": to_cart_id},
+            )
+
+        swapped_at = utc_now()
+        # Replace the cart in place so the ordinal (and therefore every quoted
+        # ordering) is preserved.  ``departed`` is copied along as zero; the
+        # broken cart is known not to have departed.
+        conn.execute(
+            "UPDATE carts SET cart_id = ? WHERE batch_id = ? AND cart_id = ?",
+            (to_cart_id, batch_id, from_cart_id),
+        )
+        conn.execute(
+            "UPDATE bag_possible_carts SET cart_id = ? "
+            "WHERE batch_id = ? AND cart_id = ?",
+            (to_cart_id, batch_id, from_cart_id),
+        )
+        conn.execute(
+            "INSERT INTO cart_swaps "
+            "(batch_id, cart_ordinal, from_cart_id, to_cart_id, label, loaded_count, "
+            " swapped_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                batch_id,
+                row["ordinal"],
+                from_cart_id,
+                to_cart_id,
+                row["label"],
+                row["loaded_count"],
+                swapped_at,
+            ),
+        )
+        _build_model(conn, batch_id)
+        return {
+            "batch_id": batch_id,
+            "from_cart_id": from_cart_id,
+            "to_cart_id": to_cart_id,
+            "loaded_count": row["loaded_count"],
+            "label": row["label"],
+            "swapped_at": swapped_at,
+            "carts": _cart_rows(conn, batch_id),
+            "retired_carts": _retired_cart_rows(conn, batch_id),
         }
 
 
@@ -522,13 +690,22 @@ def quote_plan(path: str, batch_id: str) -> dict[str, Any]:
 
 
 def _target_labels_from_changes(
-    model: YardModel, changes: list[Any]
+    model: YardModel, changes: list[Any], retired_cart_ids: set[str] | None = None
 ) -> tuple[str, ...]:
     by_cart = {cart.cart_id: i for i, cart in enumerate(model.carts)}
+    retired_cart_ids = retired_cart_ids or set()
     targets = list(model.current_labels)
     seen: set[str] = set()
     for change in changes:
         if change.cart_id not in by_cart:
+            if change.cart_id in retired_cart_ids:
+                raise DomainError(
+                    409,
+                    "cart_replaced",
+                    f"cart {change.cart_id!r} has been replaced by a spare cart; "
+                    "use the current cart id",
+                    {"cart_id": change.cart_id},
+                )
             raise DomainError(
                 422,
                 "unknown_cart",
@@ -628,7 +805,14 @@ def confirm_plan(path: str, batch_id: str, payload: ConfirmIn) -> dict[str, Any]
         state_digest = _state_digest(batch_id, carts, bags)
 
         if payload.changes is not None:
-            target = _target_labels_from_changes(model, payload.changes)
+            retired = {
+                row["from_cart_id"]
+                for row in conn.execute(
+                    "SELECT from_cart_id FROM cart_swaps WHERE batch_id = ?",
+                    (batch_id,),
+                )
+            }
+            target = _target_labels_from_changes(model, payload.changes, retired)
             plan = _validate_target_as_optimal(model, target)
         else:
             row = conn.execute(
@@ -671,14 +855,25 @@ def confirm_plan(path: str, batch_id: str, payload: ConfirmIn) -> dict[str, Any]
         applied_row = conn.execute(
             "SELECT applied_at FROM plans WHERE plan_digest = ?", (plan_digest,)
         ).fetchone()
-        if applied_row is not None and applied_row["applied_at"] is not None:
+        # A plan's target labels are tied to cart *positions*, not cart ids, so
+        # the digest recorded at quotation time stays meaningful after a spare
+        # takes over a position.  When the requested labels are already in place
+        # and the batch has already recorded a relabel entry, treat this as a
+        # replay rather than counting a second entry.
+        already_in_place = plan.labels_changed == 0
+        batch_relabel_count = _fetch_batch(conn, batch_id)["relabel_count"]
+        if already_in_place and (
+            batch_relabel_count > 0
+            or (applied_row is not None and applied_row["applied_at"] is not None)
+        ):
             # The same labels are already in place and revalidation above still
             # holds: answer idempotently instead of double-counting an entry.
+            batch_row = _fetch_batch(conn, batch_id)
             return {
                 "batch_id": batch_id,
                 "applied": True,
-                "relabeled_at": _fetch_batch(conn, batch_id)["relabeled_at"],
-                "relabel_count": _fetch_batch(conn, batch_id)["relabel_count"],
+                "relabeled_at": batch_row["relabeled_at"],
+                "relabel_count": batch_row["relabel_count"],
                 "plan_digest": plan_digest,
                 "previous_labels": _cart_rows(conn, batch_id),
                 "labels": _cart_rows(conn, batch_id),

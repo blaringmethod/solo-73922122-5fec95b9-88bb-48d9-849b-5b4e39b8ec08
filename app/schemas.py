@@ -62,6 +62,21 @@ class DepartureIn(BaseModel):
     )
 
 
+class SwapIn(BaseModel):
+    from_cart_id: str = Field(
+        ..., min_length=1, max_length=64, description="故障拖车号（现车）"
+    )
+    to_cart_id: str = Field(
+        ..., min_length=1, max_length=64, description="备用拖车号（本批从未用过）"
+    )
+
+    @model_validator(mode="after")
+    def require_distinct_carts(self) -> "SwapIn":
+        if self.from_cart_id == self.to_cart_id:
+            raise ValueError("from_cart_id and to_cart_id must differ")
+        return self
+
+
 class ExpectedChangeIn(BaseModel):
     cart_id: str = Field(..., min_length=1, max_length=64)
     to_label: str = Field(..., min_length=1, max_length=64)
@@ -99,6 +114,14 @@ class CartOut(BaseModel):
     departed_at: str | None
 
 
+class RetiredCartOut(BaseModel):
+    cart_id: str
+    replaced_by: str
+    loaded_count: int
+    label: str
+    swapped_at: str
+
+
 class BagOut(BaseModel):
     bag_id: str
     destination_line: str
@@ -111,6 +134,7 @@ class BatchOut(BaseModel):
     relabel_count: int
     relabeled_at: str | None
     carts: list[CartOut]
+    retired_carts: list[RetiredCartOut] = Field(default_factory=list)
     bags: list[BagOut]
     feasible_loading_count: int
     current_worst_case_misdelivered: int
@@ -123,6 +147,17 @@ class DepartureOut(BaseModel):
     label: str
     departed: bool
     departed_at: str
+
+
+class SwapOut(BaseModel):
+    batch_id: str
+    from_cart_id: str
+    to_cart_id: str
+    loaded_count: int
+    label: str
+    swapped_at: str
+    carts: list[CartOut]
+    retired_carts: list[RetiredCartOut]
 
 
 class ChangeOut(BaseModel):
